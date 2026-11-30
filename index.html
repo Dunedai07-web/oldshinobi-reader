@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>Old Shinobi Reader</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@zip.js/zip.js@2.7.52/dist/zip.min.js"></script>
+<style>
+:root{--bg:#0d0d0d;--panel:#1a1a1a;--line:#2e2e2e;--red:#c8102e;--red2:#e5243f;--text:#f2f2f2;--mute:#9a9a9a}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow:hidden;overscroll-behavior:none}
+button{font:inherit;color:inherit;border:0;background:none}
+#home{height:100%;display:flex;flex-direction:column;justify-content:center;padding:32px 28px;gap:14px;border-left:10px solid var(--red)}
+#home h1{margin:0;font-size:clamp(40px,14vw,72px);line-height:.95;font-weight:900;letter-spacing:-.02em}
+#home h1 span{color:var(--red)}
+#home p{margin:0 0 18px;color:var(--mute);max-width:32ch;line-height:1.45}
+.big{background:var(--red);padding:16px 22px;font-weight:700;font-size:18px;border-radius:4px;align-self:flex-start}
+.big:active{background:var(--red2)}
+#msg{color:var(--red2);min-height:1.4em;font-size:14px}
+#reader{display:none;position:fixed;inset:0;background:#000}
+#stage{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;overflow:hidden;touch-action:none}
+#img{flex:none;transform-origin:center;user-select:none;-webkit-user-drag:none;pointer-events:none}
+.bar{position:absolute;left:0;right:0;display:flex;align-items:center;justify-content:space-between;gap:6px;padding:8px 10px;background:rgba(13,13,13,.92);z-index:2;transition:opacity .15s}
+#top{top:0;padding-top:max(8px,env(safe-area-inset-top));border-bottom:2px solid var(--red);font-size:14px}
+#bot{bottom:0;padding-bottom:max(8px,env(safe-area-inset-bottom))}
+#title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+#pg{font-variant-numeric:tabular-nums;font-weight:700}
+.tool{padding:10px 12px;border-radius:4px;background:var(--panel);font-size:14px;min-width:0}
+.tool:active{background:var(--red)}
+.hide .bar{opacity:0;pointer-events:none}
+#slider{flex:1;accent-color:var(--red)}
+#loading{position:absolute;inset:0;display:none;align-items:center;justify-content:center;background:rgba(0,0,0,.6);z-index:3}
+</style>
+</head>
+<body>
+<div id="home">
+  <h1>Old<br><span>Shinobi</span><br>Reader</h1>
+  <p>Leia suas HQs em CBZ direto no Telegram. O arquivo fica no seu aparelho.</p>
+  <button class="big" id="open">Abrir HQ</button>
+  <div id="msg"></div>
+  <input type="file" id="file" hidden>
+</div>
+
+<div id="reader">
+  <div id="stage"><img id="img" alt=""></div>
+  <div class="bar" id="top"><span id="title"></span><span id="pg"></span></div>
+  <div class="bar" id="bot">
+    <button class="tool" id="bClose">Fechar</button>
+    <input type="range" id="slider" min="1" value="1">
+    <button class="tool" id="bDir">E→D</button>
+    <button class="tool" id="bFit">Largura</button>
+    <button class="tool" id="bFocus">Foco</button>
+    <button class="tool" id="bFull">Tela cheia</button>
+  </div>
+  <div id="loading">Carregando…</div>
+</div>
+
+<script>
+const tg = window.Telegram && Telegram.WebApp;
+if (tg) { tg.ready(); tg.expand(); try { tg.setHeaderColor('#0d0d0d'); tg.setBackgroundColor('#0d0d0d'); } catch(e){} }
+zip.configure({ useWebWorkers: false });
+
+const $ = id => document.getElementById(id);
+const MIME = { jpg:'image/jpeg', jpeg:'image/jpeg', png:'image/png', webp:'image/webp', gif:'image/gif', avif:'image/avif' };
+const st = { reader:null, entries:[], i:0, rtl:false, fit:'width', scale:1, tx:0, ty:0, urls:new Map(), key:'', token:0 };
+
+const store = {
+  get(k){ try { return localStorage.getItem(k); } catch(e){ return null; } },
+  set(k,v){ try { localStorage.setItem(k,v); } catch(e){} }
+};
+
+/* ---------- abrir arquivo ---------- */
+$('open').onclick = () => $('file').click();
+$('file').onchange = async e => {
+  const f = e.target.files[0]; e.target.value = '';
+  if (!f) return;
+  $('msg').textContent = '';
+  try { await openFile(f); } catch (err) { $('msg').textContent = err.message || 'Não foi possível abrir o arquivo.'; }
+};
+
+async function openFile(file) {
+  const head = new Uint8Array(await file.slice(0, 4).arrayBuffer());
+  const isZip = head[0] === 0x50 && head[1] === 0x4b;
+  const isRar = head[0] === 0x52 && head[1] === 0x61 && head[2] === 0x72 && head[3] === 0x21;
+  if (isRar) throw new Error('Este CBR usa RAR de verdade. O suporte chega na próxima etapa. Por enquanto, converta para CBZ.');
+  if (!isZip) throw new Error('Arquivo não reconhecido. Use CBZ (ou CBR que seja ZIP).');
+
+  const reader = new zip.ZipReader(new zip.BlobReader(file));
+  const all = await reader.getEntries();
+  const pages = all
+    .filter(en => !en.directory && MIME[en.filename.split('.').pop().toLowerCase()] && !/(^|\/)(__MACOSX|\.)/.test(en.filename))
+    .sort((a, b) => a.filename.localeCompare(b.filename, undefined, { numeric: true, sensitivity: 'base' }));
+  if (!pages.length) { await reader.close(); throw new Error('Nenhuma imagem encontrada no arquivo.'); }
+
+  if (st.reader) closeReader(true);
+  st.reader = reader; st.entries = pages;
+  st.key = 'os:' + file.name + ':' + file.size;
+  st.rtl = store.get('os:rtl') === '1';
+  st.fit = store.get('os:fit') || 'width';
+  const saved = parseInt(store.get(st.key), 10);
+  st.i = saved >= 0 && saved < pages.length ? saved : 0;
+
+  $('title').textContent = file.name.replace(/\.[^.]+$/, '');
+  $('slider').max = pages.length;
+  $('home').style.display = 'none';
+  $('reader').style.display = 'block';
+  $('reader').classList.remove('hide');
+  updateButtons();
+  if (tg) { tg.BackButton.show(); tg.BackButton.onClick(backHandler); }
+  show(st.i);
+}
+
+/* ---------- páginas (no máx. 3 em memória) ---------- */
+async function getUrl(i) {
+  if (st.urls.has(i)) return st.urls.get(i);
+  const en = st.entries[i];
+  const ext = en.filename.split('.').pop().toLowerCase();
+  const blob = await en.getData(new zip.BlobWriter(MIME[ext]));
+  const url = URL.createObjectURL(blob);
+  st.urls.set(i, url);
+  return url;
+}
+
+async function show(i) {
+  if (i < 0 || i >= st.entries.length) return;
+  const my = ++st.token;
+  $('loading').style.display = 'flex';
+  const url = await getUrl(i);
+  if (my !== st.token) return;
+  st.i = i;
+  const img = $('img');
+  img.onload = () => { resetView(); $('loading').style.display = 'none'; };
+  img.src = url;
+  $('pg').textContent = (i + 1) + ' / ' + st.entries.length;
+  $('slider').value = i + 1;
+  store.set(st.key, i);
+  for (const [k, u] of st.urls) if (Math.abs(k - i) > 1) { URL.revokeObjectURL(u); st.urls.delete(k); }
+  if (i + 1 < st.entries.length) getUrl(i + 1).catch(() => {});
+}
+
+const next = () => show(st.i + 1);
+const prev = () => show(st.i - 1);
+
+/* ---------- zoom e arraste ---------- */
+function applyFit() {
+  const img = $('img');
+  if (st.fit === 'width') { img.style.width = '100%'; img.style.height = 'auto'; img.style.maxWidth = 'none'; img.style.maxHeight = 'none'; }
+  else { img.style.width = 'auto'; img.style.height = '100%'; img.style.maxWidth = '100%'; img.style.maxHeight = '100%'; img.style.objectFit = 'contain'; }
+}
+function clamp() {
+  const s = $('stage'), img = $('img');
+  const w = img.offsetWidth * st.scale, h = img.offsetHeight * st.scale;
+  const mx = Math.max(0, (w - s.clientWidth) / 2), my = Math.max(0, (h - s.clientHeight) / 2);
+  st.tx = Math.min(mx, Math.max(-mx, st.tx));
+  st.ty = Math.min(my, Math.max(-my, st.ty));
+}
+function paint() { clamp(); $('img').style.transform = `translate(${st.tx}px,${st.ty}px) scale(${st.scale})`; }
+function resetView() {
+  applyFit();
+  st.scale = 1; st.tx = 0;
+  const h = $('img').offsetHeight, ch = $('stage').clientHeight;
+  st.ty = h > ch ? (h - ch) / 2 : 0;   // começa no topo da página
+  paint();
+}
+
+const ptrs = new Map();
+let pinch0 = 0, scale0 = 1, moved = 0, downT = 0, lastTap = 0, tapTimer = null;
+const stage = $('stage');
+
+stage.addEventListener('pointerdown', e => {
+  stage.setPointerCapture(e.pointerId);
+  ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (ptrs.size === 1) { moved = 0; downT = Date.now(); }
+  if (ptrs.size === 2) { const [a, b] = [...ptrs.values()]; pinch0 = Math.hypot(a.x - b.x, a.y - b.y); scale0 = st.scale; moved = 99; }
+});
+stage.addEventListener('pointermove', e => {
+  const p = ptrs.get(e.pointerId); if (!p) return;
+  const dx = e.clientX - p.x, dy = e.clientY - p.y;
+  p.x = e.clientX; p.y = e.clientY;
+  if (ptrs.size === 2) {
+    const [a, b] = [...ptrs.values()];
+    st.scale = Math.min(5, Math.max(1, scale0 * Math.hypot(a.x - b.x, a.y - b.y) / pinch0));
+    paint();
+  } else if (ptrs.size === 1) {
+    moved += Math.abs(dx) + Math.abs(dy);
+    if (st.scale > 1 || st.fit === 'width') { st.tx += dx; st.ty += dy; paint(); }
+  }
+});
+const end = e => {
+  const had = ptrs.delete(e.pointerId);
+  if (!had || ptrs.size) return;
+  if (moved < 10 && Date.now() - downT < 400) tap(e.clientX);
+  else if (moved >= 10 && moved < 99 && st.scale === 1) swipe();
+};
+stage.addEventListener('pointerup', end);
+stage.addEventListener('pointercancel', e => ptrs.delete(e.pointerId));
+
+let swipeStart = null;
+stage.addEventListener('pointerdown', e => { if (ptrs.size === 1) swipeStart = { x: e.clientX, y: e.clientY }; });
+function swipe() { /* troca de página só por toque nas bordas; arrastar apenas move a página */ }
+
+function tap(x) {
+  const now = Date.now();
+  if (now - lastTap < 300) {            // toque duplo: alterna zoom
+    clearTimeout(tapTimer); lastTap = 0;
+    if (st.scale > 1) { st.scale = 1; st.tx = 0; } else { st.scale = 2.2; }
+    paint(); return;
+  }
+  lastTap = now;
+  tapTimer = setTimeout(() => {
+    const w = stage.clientWidth;
+    if (st.scale > 1) { toggleUI(); return; }
+    if (x < w * 0.3) st.rtl ? next() : prev();
+    else if (x > w * 0.7) st.rtl ? prev() : next();
+    else toggleUI();
+  }, 260);
+}
+
+/* ---------- interface ---------- */
+const toggleUI = () => $('reader').classList.toggle('hide');
+function updateButtons() {
+  $('bDir').textContent = st.rtl ? 'D→E' : 'E→D';
+  $('bFit').textContent = st.fit === 'width' ? 'Largura' : 'Altura';
+}
+$('bDir').onclick = () => { st.rtl = !st.rtl; store.set('os:rtl', st.rtl ? '1' : '0'); updateButtons(); };
+$('bFit').onclick = () => { st.fit = st.fit === 'width' ? 'height' : 'width'; store.set('os:fit', st.fit); updateButtons(); resetView(); };
+$('bFocus').onclick = toggleUI;
+$('bFull').onclick = () => {
+  try {
+    if (tg && tg.requestFullscreen && !tg.isFullscreen) tg.requestFullscreen();
+    else if (tg && tg.exitFullscreen && tg.isFullscreen) tg.exitFullscreen();
+    else if (document.fullscreenElement) document.exitFullscreen();
+    else if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen();
+    else tg && tg.expand();
+  } catch (e) {}
+};
+$('slider').oninput = e => show(parseInt(e.target.value, 10) - 1);
+$('bClose').onclick = () => closeReader();
+
+function backHandler() { closeReader(); }
+function closeReader(silent) {
+  st.token++;
+  for (const u of st.urls.values()) URL.revokeObjectURL(u);
+  st.urls.clear();
+  if (st.reader) { st.reader.close().catch(() => {}); st.reader = null; }
+  st.entries = [];
+  $('img').removeAttribute('src');
+  $('reader').style.display = 'none';
+  $('home').style.display = 'flex';
+  if (tg) { tg.BackButton.offClick(backHandler); tg.BackButton.hide(); }
+}
+
+addEventListener('keydown', e => {
+  if (!st.entries.length) return;
+  if (e.key === 'ArrowRight') st.rtl ? prev() : next();
+  if (e.key === 'ArrowLeft') st.rtl ? next() : prev();
+});
+addEventListener('resize', () => st.entries.length && resetView());
+</script>
+</body>
+</html>
